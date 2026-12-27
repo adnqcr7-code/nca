@@ -1,197 +1,129 @@
 #!/usr/bin/env python3
-"""Run NCA v0.1 on a video, save side-by-side overlay mp4.
+"""NCA-10M overlay runner.
+
+Loads nca-10m.pt, runs autonomous entity tracking (no prompts) on a
+video, and writes a side-by-side overlay: original | model view with
+coloured instance masks and `ID{n}: {class}` labels.
 
 MITNC-1.0 (MIT + NO CLAUDE). Copyright (c) 2026 Adnan Nkhilat.
 SPDX-License-Identifier: LicenseRef-MITNC-1.0
-
-Usage:
-    python run_nca.py --video input.mp4 --out overlay.mp4
-    python run_nca.py --video input.mp4 --out overlay.mp4 --checkpoint best.pt
-
-Left panel: original frame. Right panel: model view — instance masks
-coloured by tracked ID, centre dots, ID labels, entity count.
-Checkpoint is loaded with weights_only=True.
 """
 import argparse
 import colorsys
-import math
 import os
 import sys
+import time
 
 import cv2
 import numpy as np
 import torch
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
-from model_v3 import load_v3, decode_instances  # noqa: E402
+from model_v4 import GH, GW, LabelTracker, decode_instances, load_v4
 
-GH, GW = 20, 32          # model grid
-IN_H, IN_W = 80, 128     # model input
-
-
-class Tracker:
-    """Velocity-predicted centre + colour + embedding association,
-    one-to-one by cost, lost tracks kept 90 frames for re-entry.
-    (Minimal port of the eval tracker v2.)"""
-
-    def __init__(self, max_dist=0.24, lost_frames=90):
-        self.tracks, self.next_id = {}, 1
-        self.max_dist, self.lost_frames, self.t = max_dist, lost_frames, 0
-
-    def step(self, dets):
-        self.t += 1
-        self.tracks = {i: tr for i, tr in self.tracks.items()
-                       if self.t - tr["last"] <= self.lost_frames}
-        pairs = []
-        for di, d in enumerate(dets):
-            for tid, tr in self.tracks.items():
-                gap = self.t - tr["last"]
-                px = tr["center"][0] + tr["vel"][0] * min(gap, 10)
-                py = tr["center"][1] + tr["vel"][1] * min(gap, 10)
-                dist = math.hypot(d["center"][0] - px, d["center"][1] - py)
-                gate = self.max_dist if gap == 1 else 0.34
-                if dist < gate:
-                    cd = math.dist(d.get("color", (0, 0, 0)),
-                                   tr["color"]) / 1.74
-                    cost = dist + 0.30 * cd
-                    if "embedding" in d and "embedding" in tr:
-                        cos = float(np.dot(d["embedding"], tr["embedding"]))
-                        cost += 0.25 * (1.0 - max(-1.0, min(1.0, cos))) / 2
-                    pairs.append((cost, di, tid))
-        used_d, used_t = set(), set()
-        for cost, di, tid in sorted(pairs):
-            if di in used_d or tid in used_t:
-                continue
-            dets[di]["id"] = tid
-            used_d.add(di)
-            used_t.add(tid)
-        for d in dets:
-            if "id" not in d:
-                d["id"] = self.next_id
-                self.next_id += 1
-                self.tracks[d["id"]] = {
-                    "center": d["center"], "vel": (0, 0),
-                    "color": d.get("color", (0, 0, 0)), "last": self.t}
-                if "embedding" in d:
-                    self.tracks[d["id"]]["embedding"] = d["embedding"]
-            else:
-                tr = self.tracks[d["id"]]
-                gap = max(1, self.t - tr["last"])
-                vx = (d["center"][0] - tr["center"][0]) / gap
-                vy = (d["center"][1] - tr["center"][1]) / gap
-                tr["vel"] = (0.6 * tr["vel"][0] + 0.4 * vx,
-                             0.6 * tr["vel"][1] + 0.4 * vy)
-                tr["center"] = d["center"]
-                tr["last"] = self.t
-                if "color" in d:
-                    tr["color"] = tuple(0.7 * a + 0.3 * b for a, b
-                                        in zip(tr["color"], d["color"]))
-                if "embedding" in d:
-                    old = tr.get("embedding", d["embedding"])
-                    mix = 0.7 * np.asarray(old) + 0.3 * np.asarray(
-                        d["embedding"])
-                    tr["embedding"] = mix / max(np.linalg.norm(mix), 1e-9)
-        return dets
+MODEL_W, MODEL_H = 256, 160  # training geometry; grid is GW x GH
 
 
-def id_color(tid):
-    """Deterministic bright BGR colour per track ID."""
-    h = (tid * 0.61803398875) % 1.0
+def id_color(track_id):
+    """Stable, well-separated BGR colour per track id."""
+    h = (track_id * 0.61803398875) % 1.0
     r, g, b = colorsys.hsv_to_rgb(h, 0.75, 1.0)
-    return (int(b * 255), int(g * 255), int(r * 255))
+    return int(b * 255), int(g * 255), int(r * 255)
+
+
+def draw_overlay(frame_bgr, dets):
+    """Paint instance masks + ID:class labels on a copy of the frame."""
+    out = frame_bgr.copy()
+    h, w = out.shape[:2]
+    for d in dets:
+        if d.get("id", -1) < 0:
+            continue
+        mask = cv2.resize(d["mask"].astype(np.uint8), (w, h),
+                          interpolation=cv2.INTER_NEAREST).astype(bool)
+        if not mask.any():
+            continue
+        color = np.array(id_color(d["id"]), dtype=np.float32)
+        out[mask] = (0.45 * out[mask] + 0.55 * color).astype(np.uint8)
+        ys, xs = np.where(mask)
+        x0, y0 = int(xs.min()), int(ys.min())
+        label = d.get("label", f"ID{d['id']}")
+        (tw, th), _ = cv2.getTextSize(label, cv2.FONT_HERSHEY_SIMPLEX,
+                                      0.55, 2)
+        ly = max(y0 - 6, th + 4)
+        cv2.rectangle(out, (x0, ly - th - 6), (x0 + tw + 8, ly + 2),
+                      (0, 0, 0), -1)
+        cv2.putText(out, label, (x0 + 4, ly - 2),
+                    cv2.FONT_HERSHEY_SIMPLEX, 0.55, (255, 255, 255), 2,
+                    cv2.LINE_AA)
+    return out
 
 
 def main():
     ap = argparse.ArgumentParser(description=__doc__)
-    ap.add_argument("--video", required=True, help="input video file")
-    ap.add_argument("--out", default="overlay.mp4", help="output mp4")
-    ap.add_argument("--checkpoint",
-                    default=os.path.join(os.path.dirname(
-                        os.path.abspath(__file__)), "best.pt"))
-    ap.add_argument("--centre-thresh", type=float, default=0.3)
-    ap.add_argument("--entity-thresh", type=float, default=0.5)
+    ap.add_argument("--video", required=True, help="input video path")
+    ap.add_argument("--out", default="overlay.mp4", help="output video")
+    ap.add_argument("--checkpoint", default=os.path.join(
+        os.path.dirname(os.path.abspath(__file__)), "nca-10m.pt"))
+    ap.add_argument("--device", default="cpu")
+    ap.add_argument("--thinking-steps", type=int, default=1,
+                    help="core-exchange steps per frame (trained 1-4; "
+                         "1 measured best on the hard bench)")
+    ap.add_argument("--no-grouping", action="store_true",
+                    help="disable fragment grouping at decode "
+                         "(grouping is ON by default and matters)")
     ap.add_argument("--max-frames", type=int, default=0,
-                    help="stop after N frames (0 = all)")
+                    help="stop after N frames (0 = whole video)")
     args = ap.parse_args()
 
-    model, meta = load_v3(args.checkpoint)  # weights_only=True inside
-    print(f"loaded {args.checkpoint} step={meta.get('step')} "
-          f"val_iou={meta.get('validation_iou')}")
+    model, meta = load_v4(args.checkpoint, device=args.device)
+    params = sum(p.numel() for p in model.parameters())
+    print(f"loaded {args.checkpoint}: {params:,} params, "
+          f"checkpoint step {meta.get('step', '?')}")
 
     cap = cv2.VideoCapture(args.video)
     if not cap.isOpened():
         raise SystemExit(f"cannot open video: {args.video}")
-    fps = cap.get(cv2.CAP_PROP_FPS) or 24.0
-    dt = 1.0 / fps
-
-    panel_w, panel_h = 512, 320
-    writer = cv2.VideoWriter(
-        args.out, cv2.VideoWriter_fourcc(*"mp4v"), fps,
-        (panel_w * 2, panel_h + 28))
-    if not writer.isOpened():
-        raise SystemExit(f"cannot open writer: {args.out}")
-
-    tracker, state, n = Tracker(), None, 0
+    fps_in = cap.get(cv2.CAP_PROP_FPS) or 24.0
+    writer = None
+    tracker = LabelTracker()
+    state = None
+    n = 0
+    t0 = time.time()
     with torch.no_grad():
         while True:
             ok, frame = cap.read()
             if not ok or (args.max_frames and n >= args.max_frames):
                 break
-            rgb = cv2.cvtColor(frame, cv2.COLOR_BGR2RGB)
-            small = cv2.resize(rgb, (IN_W, IN_H),
-                               interpolation=cv2.INTER_AREA)
-            x = torch.from_numpy(small[None].copy())
-            outputs, state = model(x, state, dt=dt)
-            single = {k: v[0] for k, v in outputs.items()}
-            dets = []
-            for d in decode_instances(single,
-                                      centre_thresh=args.centre_thresh,
-                                      entity_thresh=args.entity_thresh):
-                if d["area"] < 2:
-                    continue
-                big = np.kron(d["mask"], np.ones((4, 4), bool))
-                color = tuple(float(v) for v in
-                              (small[big].mean(0) / 255.0)) if big.any() \
-                    else (0.0, 0.0, 0.0)
-                dets.append({
-                    "mask": d["mask"],
-                    "center": (d["centre"][0] / GW, d["centre"][1] / GH),
-                    "conf": d["confidence"], "area": d["area"],
-                    "embedding": np.asarray(d["embedding"], float),
-                    "color": color})
+            small = cv2.resize(frame, (MODEL_W, MODEL_H))
+            rgb = cv2.cvtColor(small, cv2.COLOR_BGR2RGB)
+            tensor = torch.from_numpy(rgb[None].copy()).to(args.device)
+            outputs, state = model(
+                tensor, state=state,
+                thinking_steps=args.thinking_steps)
+            dets = decode_instances(
+                {k: v[0] for k, v in outputs.items()
+                 if isinstance(v, torch.Tensor)},
+                group=not args.no_grouping)
             dets = tracker.step(dets)
-
-            left = cv2.resize(frame, (panel_w, panel_h))
-            right = np.zeros((panel_h, panel_w, 3), np.uint8)
-            sx, sy = panel_w / GW, panel_h / GH
-            for d in dets:
-                col = id_color(d["id"])
-                mask_big = cv2.resize(
-                    d["mask"].astype(np.uint8), (panel_w, panel_h),
-                    interpolation=cv2.INTER_NEAREST).astype(bool)
-                right[mask_big] = (0.45 * np.array(col)
-                                   + 0.55 * right[mask_big]).astype(np.uint8)
-                cx = int(d["center"][0] * panel_w)
-                cy = int(d["center"][1] * panel_h)
-                cv2.circle(right, (cx, cy), 4, col, -1)
-                cv2.putText(right, str(d["id"]), (cx + 5, cy - 5),
-                            cv2.FONT_HERSHEY_SIMPLEX, 0.55, col, 2,
-                            cv2.LINE_AA)
-            canvas = np.zeros((panel_h + 28, panel_w * 2, 3), np.uint8)
-            canvas[:panel_h, :panel_w] = left
-            canvas[:panel_h, panel_w:] = right
-            cv2.putText(canvas,
-                        f"original | NCA v0.1  entities={len(dets)}  "
-                        f"frame={n}",
-                        (8, panel_h + 20), cv2.FONT_HERSHEY_SIMPLEX,
-                        0.55, (255, 255, 255), 1, cv2.LINE_AA)
-            writer.write(canvas)
+            overlay = draw_overlay(frame, dets)
+            side = np.hstack([frame, overlay])
+            if writer is None:
+                h, w = side.shape[:2]
+                writer = cv2.VideoWriter(
+                    args.out, cv2.VideoWriter_fourcc(*"mp4v"),
+                    fps_in, (w, h))
+                if not writer.isOpened():
+                    raise SystemExit(f"cannot write: {args.out}")
+            writer.write(side)
             n += 1
             if n % 50 == 0:
-                print(f"frame {n} entities={len(dets)}")
+                print(f"  {n} frames, {n / (time.time() - t0):.2f} fps")
     cap.release()
-    writer.release()
-    print(f"wrote {args.out} ({n} frames @ {fps:.1f} fps)")
+    if writer is not None:
+        writer.release()
+    dt = time.time() - t0
+    print(f"done: {n} frames -> {args.out} "
+          f"({n / dt:.2f} fps incl. decode+draw on {args.device})")
 
 
 if __name__ == "__main__":
